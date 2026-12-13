@@ -1,11 +1,17 @@
 import { createClient } from 'npm:@supabase/supabase-js@2';
 
-const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers':
-    'authorization, x-client-info, apikey, content-type',
-  'Access-Control-Allow-Methods': 'POST, OPTIONS',
-};
+function buildCorsHeaders(req: Request) {
+  return {
+    'Access-Control-Allow-Origin': '*',
+    // Reflete os headers pedidos no preflight: versões novas do supabase-js
+    // enviam headers extras (x-supabase-*), que quebravam com uma lista fixa.
+    'Access-Control-Allow-Headers':
+      req.headers.get('Access-Control-Request-Headers') ??
+      'authorization, x-client-info, apikey, content-type',
+    'Access-Control-Allow-Methods': 'POST, OPTIONS',
+    'Access-Control-Max-Age': '86400',
+  };
+}
 
 interface PlaceResult {
   id?: string;
@@ -29,7 +35,7 @@ async function auditarSite(websiteUri?: string) {
   }
 
   const urlLimpa = websiteUri!.trim();
-  const temHttps = urlLimpa.toLowerCase().startsWith('https://');
+  let temHttps = urlLimpa.toLowerCase().startsWith('https://');
   let mobileOk = false;
   let temWhatsappDireto = false;
   let falhaConexao = false;
@@ -43,6 +49,7 @@ async function auditarSite(websiteUri?: string) {
       headers: { 'User-Agent': 'Mozilla/5.0 RadarB2B-Audit/1.0' },
       redirect: 'follow',
     });
+    if (res.url) temHttps = res.url.toLowerCase().startsWith('https://');
     if (res.ok) {
       const html = (await res.text()).toLowerCase();
       mobileOk = html.includes('name="viewport"') || html.includes("name='viewport'");
@@ -119,6 +126,7 @@ function montarMensagemInicial(params: {
 }
 
 Deno.serve(async (req) => {
+  const corsHeaders = buildCorsHeaders(req);
   if (req.method === 'OPTIONS') {
     return new Response('ok', { headers: corsHeaders });
   }
@@ -175,15 +183,18 @@ Deno.serve(async (req) => {
       : [];
 
     const supabase = createClient(supabaseUrl, serviceRoleKey);
-    const registros = [];
+    const validos = places.filter((p) => p.id && p.displayName?.text);
+    // Em paralelo: antes era sequencial (até 10 x 5s) e podia estourar o tempo da função.
+    const audits = await Promise.all(validos.map((p) => auditarSite(p.websiteUri)));
+    const registrosMap = new Map<string, Record<string, unknown>>();
 
-    for (const p of places) {
-      if (!p.id || !p.displayName?.text) continue;
+    for (let i = 0; i < validos.length; i++) {
+      const p = validos[i] as Required<Pick<PlaceResult, 'id' | 'displayName'>> & PlaceResult;
       const avaliacoes = p.userRatingCount ?? 0;
-      const audit = await auditarSite(p.websiteUri);
+      const audit = audits[i];
       const { score, problemas } = calcularScoreEProblemas(audit, avaliacoes);
       const mensagem = montarMensagemInicial({
-        nome: p.displayName.text,
+        nome: p.displayName!.text!,
         nicho: nicho.trim(),
         cidade: cidade.trim(),
         nota: p.rating,
@@ -199,9 +210,9 @@ Deno.serve(async (req) => {
           : `55${telefoneLimpo}`
         : null;
 
-      registros.push({
+      registrosMap.set(p.id!, {
         place_id: p.id,
-        nome: p.displayName.text,
+        nome: p.displayName!.text,
         nicho: nicho.trim(),
         cidade: cidade.trim(),
         telefone: telefoneE164,
@@ -217,6 +228,14 @@ Deno.serve(async (req) => {
         mensagem_abordagem: mensagem,
         valor_estimado: !audit.temSite ? 1800 : 2200,
         updated_at: new Date().toISOString(),
+      });
+    }
+    const registros = Array.from(registrosMap.values());
+
+    if (registros.length === 0) {
+      return new Response(JSON.stringify({ leads: [] }), {
+        status: 200,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       });
     }
 

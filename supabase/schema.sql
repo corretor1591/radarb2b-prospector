@@ -29,6 +29,9 @@ create index if not exists idx_leads_score on public.leads(opportunity_score des
 
 alter table public.leads enable row level security;
 
+-- idempotente: pode rodar o script várias vezes sem erro "policy already exists"
+drop policy if exists "allow_all_temp" on public.leads;
+
 create policy "allow_all_temp"
 on public.leads
 for all
