@@ -1,0 +1,6 @@
+project_id = "radarb2b-prospector"
+
+# A função é chamada pelo navegador com a chave anon/publishable.
+# Sem isto, deploy pelo painel/CI liga a verificação de JWT e a chamada volta 401.
+[functions.prospect-search]
+verify_jwt = false
